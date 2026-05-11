@@ -58,6 +58,11 @@ input int      InpScorePriceAction = 2;       // Pts for pin/engulfing/wick pric
 input int      InpScoreMeanReversion = 0;     // Bonus for BB outer + RSI extreme (disabled: counter-trend)
 input int      InpScoreSwingReject = 0;       // Bonus for swing rejection (disabled: counter-trend)
 input int      InpScoreMomentum   = 2;        // Pts for Momentum indicator on the side of trend
+input int      InpScoreInsideBar  = 3;        // Pts for Inside-Bar continuation setup (Volman/Babypips)
+input int      InpScoreNR4        = 2;        // Pts for Narrow-Range-4 squeeze (Fisher)
+input int      InpScoreNR7Bonus   = 1;        // Extra pts when NR7 (smallest of 7)
+input int      InpScoreBbSqueeze  = 2;        // Pts for Bollinger Squeeze breakout
+input double   InpBbSqueezeRatio  = 0.7;      // Curr BB width < ratio * avg BB width for squeeze
 input double   InpRsiExtremeOversold = 30.0;  // RSI level for mean-reversion BUY trigger
 input double   InpRsiExtremeOverbought = 70.0;// RSI level for mean-reversion SELL trigger
 input int      InpSwingLookback   = 20;       // Bars to look back for swing high/low
@@ -888,6 +893,59 @@ private:
       return false;
    }
 
+   //--- Inside Bar continuation setup (Volman / Babypips Inside Bar Momentum)
+   //   - rates[1] is the inside bar; rates[2] is the mother bar
+   //   - inside if high<=mother.high AND low>=mother.low (strict containment)
+   //   - bullish continuation: mother is up-bar (close>open), uptrend trend gate ensures direction
+   int ScoreInsideBar(bool bullish, const MqlRates &rates[])
+   {
+      if(ArraySize(rates) < 3) return 0;
+      double mH = rates[2].high, mL = rates[2].low;
+      double iH = rates[1].high, iL = rates[1].low;
+      bool inside = (iH <= mH && iL >= mL && (iH - iL) < (mH - mL));
+      if(!inside) return 0;
+      // For trend-continuation: mother bar must be in trade direction
+      if(bullish  && rates[2].close > rates[2].open) return InpScoreInsideBar;
+      if(!bullish && rates[2].close < rates[2].open) return InpScoreInsideBar;
+      return 0;
+   }
+
+   //--- Narrow-Range (Mark Fisher NR4/NR7) — volatility contraction precedes expansion
+   //   rates[1].range is the smallest of last 4 (NR4) or 7 (NR7) bars
+   int ScoreNarrowRange(const MqlRates &rates[])
+   {
+      if(ArraySize(rates) < 8) return 0;
+      double r1 = rates[1].high - rates[1].low;
+      bool nr4 = true, nr7 = true;
+      for(int i = 2; i <= 4; i++) // compare against bars 2..4
+         if((rates[i].high - rates[i].low) <= r1) { nr4 = false; break; }
+      if(!nr4) return 0;
+      for(int i = 2; i <= 7; i++) // extend check for NR7
+         if((rates[i].high - rates[i].low) <= r1) { nr7 = false; break; }
+      int pts = InpScoreNR4;
+      if(nr7) pts += InpScoreNR7Bonus;
+      return pts;
+   }
+
+   //--- Bollinger Squeeze (volatility contraction relative to baseline)
+   //   Current BB width < ratio * average BB width over last N closed bars
+   int ScoreBbSqueeze(const MqlRates &rates[])
+   {
+      int n = ArraySize(m_ind.BbUpper);
+      if(n < 6) return 0;
+      double cur = m_ind.BbUpper[1] - m_ind.BbLower[1];
+      double sum = 0.0; int cnt = 0;
+      for(int i = 2; i < MathMin(n, 7); i++)
+      {
+         double w = m_ind.BbUpper[i] - m_ind.BbLower[i];
+         if(w > 0) { sum += w; cnt++; }
+      }
+      if(cnt == 0) return 0;
+      double avg = sum / cnt;
+      if(cur < avg * InpBbSqueezeRatio) return InpScoreBbSqueeze;
+      return 0;
+   }
+
    //--- MACD histogram accelerating (i.e. momentum growing on trend side)
    bool HasMacdAccel(bool bullish)
    {
@@ -1105,6 +1163,20 @@ public:
       buyScore  += ScoreMomentum(true);
       sellScore += ScoreMomentum(false);
 
+      // Inside-Bar continuation (Volman / Babypips) — high-probability trend continuation
+      buyScore  += ScoreInsideBar(true,  rates);
+      sellScore += ScoreInsideBar(false, rates);
+
+      // Narrow-Range squeeze (Mark Fisher NR4/NR7) — direction-agnostic squeeze, both sides
+      int nrPts = ScoreNarrowRange(rates);
+      buyScore  += nrPts;
+      sellScore += nrPts;
+
+      // Bollinger Squeeze breakout — direction-agnostic volatility contraction
+      int bbsqPts = ScoreBbSqueeze(rates);
+      buyScore  += bbsqPts;
+      sellScore += bbsqPts;
+
       // Mean-reversion bonus (BB outer + RSI extreme + reversal candle)
       // Default weight 0 (counter-trend) — only active if user enables InpScoreMeanReversion>0
       buyScore  += ScoreMeanReversion(true,  rates);
@@ -1115,11 +1187,20 @@ public:
       buyScore  += ScoreSwingRejection(true,  rates);
       sellScore += ScoreSwingRejection(false, rates);
 
-      // Hard price-action gate: even with high score, require a reversal candle
+      // Hard price-action gate: require ANY high-probability setup
+      //   - reversal candle (pin/engulfing/wick), OR
+      //   - Inside-Bar continuation, OR
+      //   - Narrow-Range squeeze (NR4+), OR
+      //   - Bollinger Squeeze
+      // Any one of these provides an entry "trigger".
       if(InpRequirePriceAction)
       {
-         bool buyPA  = HasPriceAction(true,  rates);
-         bool sellPA = HasPriceAction(false, rates);
+         bool buyIB   = (ScoreInsideBar(true,  rates) > 0);
+         bool sellIB  = (ScoreInsideBar(false, rates) > 0);
+         bool nrAny   = (ScoreNarrowRange(rates) > 0);
+         bool sqAny   = (ScoreBbSqueeze(rates)   > 0);
+         bool buyPA   = HasPriceAction(true,  rates) || buyIB  || nrAny || sqAny;
+         bool sellPA  = HasPriceAction(false, rates) || sellIB || nrAny || sqAny;
          if(!buyPA)  buyScore  = 0;
          if(!sellPA) sellScore = 0;
       }
