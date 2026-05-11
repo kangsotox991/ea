@@ -27,7 +27,7 @@ input double   InpSlopeMinPoints  = 0.2;      // Min EMA21 slope (points/bar)
 
 //--- Higher Timeframe Filter (H1)
 input group "=== HTF Bias Filter (H1) ==="
-input bool     InpUseH1Filter     = false;    // Use H1 EMA200 filter (default off)
+input bool     InpUseH1Filter     = true;     // Use H1 EMA200 filter as HTF bias (mandatory trend gate)
 input int      InpH1EmaPeriod     = 200;      // H1 EMA Period
 
 //--- Entry Signals (executes on selected timeframe)
@@ -42,7 +42,7 @@ input double   InpPullbackAtrMult = 0.7;      // Pullback tolerance around EMA9 
 
 //--- Confluence Scoring (multi-strategy confirmation)
 input group "=== Confluence Scoring ==="
-input int      InpMinConfluenceScore = 6;     // Min total score to enter (~16 max, higher = more selective)
+input int      InpMinConfluenceScore = 5;     // Min total score to enter (~16 max, higher = more selective)
 input int      InpScoreTrendEma   = 2;        // Pts for EMA9/21 alignment + slope
 input int      InpScoreAdx        = 1;        // Pts for ADX > threshold
 input int      InpScoreH1Bias     = 1;        // Pts for H1 EMA200 bias agreement
@@ -55,13 +55,19 @@ input int      InpScoreMacd       = 1;        // Pts for MACD histogram momentum
 input int      InpScoreStoch      = 1;        // Pts for Stochastic K>D in OS/OB zone
 input int      InpScoreVolume     = 1;        // Pts for tick volume > average
 input int      InpScorePriceAction = 2;       // Pts for pin/engulfing/wick price action
-input int      InpScoreMeanReversion = 3;     // Bonus for BB outer + RSI extreme + reversal
-input int      InpScoreSwingReject = 2;       // Bonus for swing high/low rejection
+input int      InpScoreMeanReversion = 0;     // Bonus for BB outer + RSI extreme (disabled: counter-trend)
+input int      InpScoreSwingReject = 0;       // Bonus for swing rejection (disabled: counter-trend)
+input int      InpScoreMomentum   = 2;        // Pts for Momentum indicator on the side of trend
 input double   InpRsiExtremeOversold = 30.0;  // RSI level for mean-reversion BUY trigger
 input double   InpRsiExtremeOverbought = 70.0;// RSI level for mean-reversion SELL trigger
 input int      InpSwingLookback   = 20;       // Bars to look back for swing high/low
 input bool     InpRequirePriceAction = true;  // Hard-require a reversal candle (boosts win rate)
 input bool     InpRequireRegimeAlign = false; // If true, only trade matching detected regime
+input bool     InpStrictTrendOnly    = true;  // Mandatory: BUY only if M5 trend BULLISH, SELL only if BEARISH
+input bool     InpRequireH1Bias      = true;  // Mandatory: price must be on right side of H1 EMA200
+input bool     InpRequireMomentum    = true;  // Mandatory: Momentum indicator must confirm direction
+input bool     InpRequireMacdAccel   = true;  // Mandatory: MACD histogram accelerating with trend
+input double   InpMomentumMinDist    = 0.10;  // Min |Momentum - 100| for confirmation
 
 //--- Volatility (ATR on M1 vs its own baseline)
 input group "=== Volatility Filter ==="
@@ -138,6 +144,7 @@ input double   InpBbDeviation     = 2.0;      // Bollinger deviation
 input int      InpMacdFast        = 12;       // MACD fast EMA
 input int      InpMacdSlow        = 26;       // MACD slow EMA
 input int      InpMacdSignal      = 9;        // MACD signal SMA
+input int      InpMomentumPeriod  = 14;       // Momentum indicator period
 input int      InpStochK          = 5;        // Stochastic %K period
 input int      InpStochD          = 3;        // Stochastic %D period
 input int      InpStochSlow       = 3;        // Stochastic slowing
@@ -340,6 +347,7 @@ private:
    int m_hBbX;
    int m_hMacdX;
    int m_hStochX;
+   int m_hMomX;
 
    // H1 bias
    int m_hEmaH1;
@@ -356,6 +364,7 @@ public:
    double BbUpper[], BbLower[], BbMid[];
    double MacdMain[], MacdSignal[];
    double StochK[], StochD[];
+   double Momentum[];
    double EmaH1[];
 
    CIndicators()
@@ -372,6 +381,7 @@ public:
       m_hBbX       = INVALID_HANDLE;
       m_hMacdX     = INVALID_HANDLE;
       m_hStochX    = INVALID_HANDLE;
+      m_hMomX      = INVALID_HANDLE;
       m_hEmaH1     = INVALID_HANDLE;
       m_execTF     = PERIOD_M5;
    }
@@ -396,6 +406,7 @@ public:
       m_hMacdX     = iMACD(_Symbol, m_execTF, InpMacdFast, InpMacdSlow, InpMacdSignal, PRICE_CLOSE);
       m_hStochX    = iStochastic(_Symbol, m_execTF, InpStochK, InpStochD, InpStochSlow,
                                  MODE_SMA, STO_LOWHIGH);
+      m_hMomX      = iMomentum(_Symbol, m_execTF, InpMomentumPeriod, PRICE_CLOSE);
 
       // H1 bias
       if(InpUseH1Filter)
@@ -408,7 +419,7 @@ public:
          m_hEmaFastX == INVALID_HANDLE || m_hEmaSlowX == INVALID_HANDLE ||
          m_hRsiX == INVALID_HANDLE || m_hAtrX == INVALID_HANDLE ||
          m_hBbX == INVALID_HANDLE || m_hMacdX == INVALID_HANDLE ||
-         m_hStochX == INVALID_HANDLE)
+         m_hStochX == INVALID_HANDLE || m_hMomX == INVALID_HANDLE)
          return false;
 
       if(InpUseH1Filter && m_hEmaH1 == INVALID_HANDLE)
@@ -437,6 +448,7 @@ public:
       ArraySetAsSeries(MacdSignal, true);
       ArraySetAsSeries(StochK, true);
       ArraySetAsSeries(StochD, true);
+      ArraySetAsSeries(Momentum, true);
       ArraySetAsSeries(EmaH1, true);
 
       int need = MathMax(InpTrendBars + 5, 10);
@@ -464,6 +476,7 @@ public:
       if(CopyBuffer(m_hMacdX, 1, 0, needConf, MacdSignal)  < needConf) return false;
       if(CopyBuffer(m_hStochX, 0, 0, needConf, StochK)     < needConf) return false;
       if(CopyBuffer(m_hStochX, 1, 0, needConf, StochD)     < needConf) return false;
+      if(CopyBuffer(m_hMomX,   0, 0, needConf, Momentum)   < needConf) return false;
 
       if(InpUseH1Filter)
       {
@@ -489,6 +502,7 @@ public:
       if(m_hBbX       != INVALID_HANDLE) IndicatorRelease(m_hBbX);
       if(m_hMacdX     != INVALID_HANDLE) IndicatorRelease(m_hMacdX);
       if(m_hStochX    != INVALID_HANDLE) IndicatorRelease(m_hStochX);
+      if(m_hMomX      != INVALID_HANDLE) IndicatorRelease(m_hMomX);
       if(m_hEmaH1     != INVALID_HANDLE) IndicatorRelease(m_hEmaH1);
    }
 };
@@ -855,6 +869,46 @@ private:
       return 0;
    }
 
+   //--- Momentum (iMomentum oscillates around 100)
+   int ScoreMomentum(bool bullish)
+   {
+      if(ArraySize(m_ind.Momentum) < 2) return 0;
+      double mom = m_ind.Momentum[1];
+      if(bullish  && mom > 100.0 + InpMomentumMinDist) return InpScoreMomentum;
+      if(!bullish && mom < 100.0 - InpMomentumMinDist) return InpScoreMomentum;
+      return 0;
+   }
+
+   bool HasMomentum(bool bullish)
+   {
+      if(ArraySize(m_ind.Momentum) < 2) return false;
+      double mom = m_ind.Momentum[1];
+      if(bullish  && mom > 100.0 + InpMomentumMinDist) return true;
+      if(!bullish && mom < 100.0 - InpMomentumMinDist) return true;
+      return false;
+   }
+
+   //--- MACD histogram accelerating (i.e. momentum growing on trend side)
+   bool HasMacdAccel(bool bullish)
+   {
+      if(ArraySize(m_ind.MacdMain) < 3 || ArraySize(m_ind.MacdSignal) < 3) return false;
+      double histNow  = m_ind.MacdMain[1] - m_ind.MacdSignal[1];
+      double histPrev = m_ind.MacdMain[2] - m_ind.MacdSignal[2];
+      if(bullish  && histNow > 0 && histNow > histPrev) return true;
+      if(!bullish && histNow < 0 && histNow < histPrev) return true;
+      return false;
+   }
+
+   //--- Strict H1 EMA200 bias gate
+   bool HasH1Bias(bool bullish)
+   {
+      if(!InpUseH1Filter) return true; // disabled = always pass
+      if(ArraySize(m_ind.EmaH1) < 2) return false;
+      double price = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      if(bullish)  return (price > m_ind.EmaH1[1]);
+      else         return (price < m_ind.EmaH1[1]);
+   }
+
    int ScorePriceAction(bool bullish, const MqlRates &rates[])
    {
       if(ArraySize(rates) < 3) return 0;
@@ -1047,11 +1101,17 @@ public:
       buyScore  += ScorePriceAction(true,  rates);
       sellScore += ScorePriceAction(false, rates);
 
+      // Momentum points (always on trend side)
+      buyScore  += ScoreMomentum(true);
+      sellScore += ScoreMomentum(false);
+
       // Mean-reversion bonus (BB outer + RSI extreme + reversal candle)
+      // Default weight 0 (counter-trend) — only active if user enables InpScoreMeanReversion>0
       buyScore  += ScoreMeanReversion(true,  rates);
       sellScore += ScoreMeanReversion(false, rates);
 
       // Swing rejection bonus (price wicked into swing extreme and closed back)
+      // Default weight 0 (counter-trend) — only active if user enables InpScoreSwingReject>0
       buyScore  += ScoreSwingRejection(true,  rates);
       sellScore += ScoreSwingRejection(false, rates);
 
@@ -1062,6 +1122,34 @@ public:
          bool sellPA = HasPriceAction(false, rates);
          if(!buyPA)  buyScore  = 0;
          if(!sellPA) sellScore = 0;
+      }
+
+      // STRICT TREND GATE: BUY only if M5 trend is BULLISH, SELL only if BEARISH
+      if(InpStrictTrendOnly)
+      {
+         if(trend != TREND_BULLISH) buyScore  = 0;
+         if(trend != TREND_BEARISH) sellScore = 0;
+      }
+
+      // STRICT H1 BIAS GATE: price must be on right side of H1 EMA200
+      if(InpRequireH1Bias)
+      {
+         if(!HasH1Bias(true))  buyScore  = 0;
+         if(!HasH1Bias(false)) sellScore = 0;
+      }
+
+      // STRICT MOMENTUM GATE: Momentum oscillator must be on the trade side
+      if(InpRequireMomentum)
+      {
+         if(!HasMomentum(true))  buyScore  = 0;
+         if(!HasMomentum(false)) sellScore = 0;
+      }
+
+      // STRICT MACD ACCEL GATE: MACD histogram accelerating in trade direction
+      if(InpRequireMacdAccel)
+      {
+         if(!HasMacdAccel(true))  buyScore  = 0;
+         if(!HasMacdAccel(false)) sellScore = 0;
       }
 
       // Regime alignment (optional): block range-mode trades in strong trend & vice versa
@@ -1089,12 +1177,11 @@ public:
          PrintFormat("[SCALPER][SCORE] trend=%d regime=%d buy=%d sell=%d min=%d",
                      (int)trend, regime, buyScore, sellScore, InpMinConfluenceScore);
 
-      // Avoid signals that are tied or both flat
-      if(buyScore >= InpMinConfluenceScore && buyScore > sellScore &&
-         trend != TREND_BEARISH)
+      // Final fire condition (strict gates above already enforced)
+      // When InpStrictTrendOnly=true: only one side can have score > 0 by construction.
+      if(buyScore >= InpMinConfluenceScore && buyScore > sellScore)
          return SIGNAL_BUY;
-      if(sellScore >= InpMinConfluenceScore && sellScore > buyScore &&
-         trend != TREND_BULLISH)
+      if(sellScore >= InpMinConfluenceScore && sellScore > buyScore)
          return SIGNAL_SELL;
 
       if(InpDebugSkipReasons)
