@@ -23,26 +23,31 @@ input int      InpEmaSlow         = 21;       // Slow EMA Period
 input int      InpAdxPeriod       = 14;       // ADX Period
 input double   InpAdxMin          = 20.0;     // Minimum ADX for trend
 input int      InpTrendBars       = 3;        // Bars above/below EMA
-input double   InpSlopeMinPoints  = 0.5;      // Min EMA21 slope (points/bar)
+input double   InpSlopeMinPoints  = 0.2;      // Min EMA21 slope (points/bar)
 
 //--- Higher Timeframe Filter (H1)
 input group "=== HTF Bias Filter (H1) ==="
-input bool     InpUseH1Filter     = true;     // Use H1 EMA200 filter
+input bool     InpUseH1Filter     = false;    // Use H1 EMA200 filter (default off)
 input int      InpH1EmaPeriod     = 200;      // H1 EMA Period
 
 //--- Entry Signals (M1)
 input group "=== Entry Signals (M1) ==="
 input int      InpRsiPeriod       = 14;       // RSI Period
-input double   InpRsiBuyLevel     = 55.0;     // RSI Buy threshold
-input double   InpRsiSellLevel    = 45.0;     // RSI Sell threshold
+input double   InpRsiBuyLevel     = 52.0;     // RSI Buy threshold
+input double   InpRsiSellLevel    = 48.0;     // RSI Sell threshold
 input int      InpRsiCrossLookback = 5;       // RSI cross 50 lookback bars
-input double   InpPinWickRatio    = 2.0;      // Pin bar wick/body ratio
+input bool     InpRsiRequireCross = false;    // Require RSI cross 50 in lookback (else just level)
+input double   InpPinWickRatio    = 1.5;      // Pin bar wick/body ratio
+input double   InpPullbackAtrMult = 0.5;      // Pullback tolerance around EMA9 (xATR)
+input bool     InpRequirePriceAction = false; // Require PA pattern (false = volume + RSI suffices)
+input bool     InpRequireVolumeUp = true;     // Require tick volume > previous bar
 
-//--- Volatility (ATR)
+//--- Volatility (ATR on M1 vs its own baseline)
 input group "=== Volatility Filter ==="
 input int      InpAtrPeriod       = 14;       // ATR Period
-input double   InpAtrMinMultiple  = 0.5;      // ATR min (fraction of 20-bar avg)
-input double   InpAtrMaxMultiple  = 3.0;      // ATR max (multiple of 20-bar avg)
+input int      InpAtrBaselineBars = 50;       // Bars to average for ATR baseline
+input double   InpAtrMinMultiple  = 0.5;      // ATR min (fraction of baseline)
+input double   InpAtrMaxMultiple  = 3.0;      // ATR max (multiple of baseline)
 
 //--- Spread Protection
 input group "=== Spread Protection ==="
@@ -96,6 +101,11 @@ input group "=== Execution ==="
 input int      InpSlippage        = 10;       // Max slippage (points)
 input int      InpMaxRetries      = 3;        // Order retry attempts
 input ulong    InpMagic           = 20240101; // EA magic number
+
+//--- Debug
+input group "=== Debug ==="
+input bool     InpDebugMode       = false;    // Verbose journal logging
+input bool     InpDebugSkipReasons = false;   // Log reason for each skipped entry (very verbose)
 
 //====================================================================
 // ENUMERATIONS
@@ -363,7 +373,8 @@ public:
       if(CopyBuffer(m_hAdxM5, 2, 0, need, AdxMinusM5)    < need) return false;
       if(CopyBuffer(m_hAtrM5, 0, 0, need, AtrM5)         < need) return false;
 
-      int needM1 = MathMax(InpRsiCrossLookback + 3, 10);
+      int needM1 = MathMax(InpAtrBaselineBars + 5,
+                           MathMax(InpRsiCrossLookback + 3, 10));
       if(CopyBuffer(m_hEmaFastM1, 0, 0, needM1, EmaFastM1) < needM1) return false;
       if(CopyBuffer(m_hEmaSlowM1, 0, 0, needM1, EmaSlowM1) < needM1) return false;
       if(CopyBuffer(m_hRsiM1, 0, 0, needM1, RsiM1)         < needM1) return false;
@@ -501,21 +512,34 @@ public:
       double currentAtr = m_ind.AtrM1[1];
       if(currentAtr <= 0) return false;
 
-      // Compare to 20-bar average ATR on M5 for reference
-      double avgAtr = 0;
-      int count = MathMin(ArraySize(m_ind.AtrM5), 5);
+      // Apple-to-apple: compare M1 ATR vs its own N-bar moving average.
+      int avail = ArraySize(m_ind.AtrM1);
+      int count = MathMin(InpAtrBaselineBars, avail - 1);
+      if(count < 5) return true;  // not enough history yet — don't block
+
+      double sum = 0;
       for(int i = 1; i <= count; i++)
-         avgAtr += m_ind.AtrM5[i];
-      if(count > 0) avgAtr /= count;
+         sum += m_ind.AtrM1[i];
+      double avgAtr = sum / count;
       if(avgAtr <= 0) return false;
 
-      // Scale M1 ATR to comparable units with M5 ATR reference
       if(currentAtr < avgAtr * InpAtrMinMultiple)
          return false;
       if(currentAtr > avgAtr * InpAtrMaxMultiple)
          return false;
 
       return true;
+   }
+
+   double GetBaselineAtr()
+   {
+      int avail = ArraySize(m_ind.AtrM1);
+      int count = MathMin(InpAtrBaselineBars, avail - 1);
+      if(count < 5) return 0;
+      double sum = 0;
+      for(int i = 1; i <= count; i++)
+         sum += m_ind.AtrM1[i];
+      return sum / count;
    }
 
    double GetCurrentAtr()
@@ -608,61 +632,89 @@ public:
       if(CopyTickVolume(_Symbol, PERIOD_M1, 0, 5, volumes) < 3)
          return SIGNAL_NONE;
 
+      double atrM1 = (ArraySize(m_ind.AtrM1) > 1) ? m_ind.AtrM1[1] : 0;
+      double tolerance = atrM1 * InpPullbackAtrMult;
+
       if(trend == TREND_BULLISH)
       {
-         // Step 2: Pullback into EMA zone
-         double price = m1Rates[1].close;
+         // Step 2: Pullback — price within tolerance of EMA9 OR between EMA9 and EMA21.
+         double price   = m1Rates[1].close;
          double emaFast = m_ind.EmaFastM1[1];
          double emaSlow = m_ind.EmaSlowM1[1];
-         bool inPullback = (price <= emaFast) || (price >= emaSlow && price <= emaFast);
-         if(!inPullback) return SIGNAL_NONE;
+         bool nearEmaFast = (MathAbs(price - emaFast) <= tolerance);
+         bool betweenEmas = (price >= MathMin(emaFast, emaSlow) &&
+                             price <= MathMax(emaFast, emaSlow));
+         bool inPullback  = nearEmaFast || betweenEmas;
+         if(!inPullback) { LogSkip("buy: not in pullback zone"); return SIGNAL_NONE; }
 
-         // Step 3: RSI > threshold + RSI crossed above 50 recently
-         if(m_ind.RsiM1[1] < InpRsiBuyLevel) return SIGNAL_NONE;
-         if(!RsiCrossedAbove50()) return SIGNAL_NONE;
+         // Step 3: RSI — level OR cross, depending on config.
+         bool rsiOk = (m_ind.RsiM1[1] >= InpRsiBuyLevel);
+         if(InpRsiRequireCross)
+            rsiOk = rsiOk && RsiCrossedAbove50();
+         else
+            rsiOk = rsiOk || RsiCrossedAbove50();
+         if(!rsiOk) { LogSkip("buy: RSI condition fail"); return SIGNAL_NONE; }
 
-         // Volume confirmation
-         if(volumes[1] <= volumes[2]) return SIGNAL_NONE;
+         // Volume confirmation (optional)
+         if(InpRequireVolumeUp && volumes[1] <= volumes[2])
+         { LogSkip("buy: volume not increasing"); return SIGNAL_NONE; }
 
-         // Step 4: Price action
-         bool pa = IsBullishPinBar(m1Rates[1]) ||
-                   IsBullishEngulfing(m1Rates[2], m1Rates[1]) ||
-                   (m1Rates[1].close > m1Rates[1].open &&
-                    (MathMin(m1Rates[1].open, m1Rates[1].close) - m1Rates[1].low) >
-                    MathAbs(m1Rates[1].close - m1Rates[1].open));
-         if(!pa) return SIGNAL_NONE;
+         // Step 4: Price action (optional)
+         if(InpRequirePriceAction)
+         {
+            bool pa = IsBullishPinBar(m1Rates[1]) ||
+                      IsBullishEngulfing(m1Rates[2], m1Rates[1]) ||
+                      (m1Rates[1].close > m1Rates[1].open &&
+                       (MathMin(m1Rates[1].open, m1Rates[1].close) - m1Rates[1].low) >
+                       MathAbs(m1Rates[1].close - m1Rates[1].open));
+            if(!pa) { LogSkip("buy: no price action"); return SIGNAL_NONE; }
+         }
 
          return SIGNAL_BUY;
       }
 
       if(trend == TREND_BEARISH)
       {
-         // Step 2: Pullback into EMA zone (above)
-         double price = m1Rates[1].close;
+         double price   = m1Rates[1].close;
          double emaFast = m_ind.EmaFastM1[1];
          double emaSlow = m_ind.EmaSlowM1[1];
-         bool inPullback = (price >= emaFast) || (price <= emaSlow && price >= emaFast);
-         if(!inPullback) return SIGNAL_NONE;
+         bool nearEmaFast = (MathAbs(price - emaFast) <= tolerance);
+         bool betweenEmas = (price >= MathMin(emaFast, emaSlow) &&
+                             price <= MathMax(emaFast, emaSlow));
+         bool inPullback  = nearEmaFast || betweenEmas;
+         if(!inPullback) { LogSkip("sell: not in pullback zone"); return SIGNAL_NONE; }
 
-         // Step 3: RSI < threshold + crossed below 50
-         if(m_ind.RsiM1[1] > InpRsiSellLevel) return SIGNAL_NONE;
-         if(!RsiCrossedBelow50()) return SIGNAL_NONE;
+         bool rsiOk = (m_ind.RsiM1[1] <= InpRsiSellLevel);
+         if(InpRsiRequireCross)
+            rsiOk = rsiOk && RsiCrossedBelow50();
+         else
+            rsiOk = rsiOk || RsiCrossedBelow50();
+         if(!rsiOk) { LogSkip("sell: RSI condition fail"); return SIGNAL_NONE; }
 
-         // Volume
-         if(volumes[1] <= volumes[2]) return SIGNAL_NONE;
+         if(InpRequireVolumeUp && volumes[1] <= volumes[2])
+         { LogSkip("sell: volume not increasing"); return SIGNAL_NONE; }
 
-         // Step 4: Price action
-         bool pa = IsBearishPinBar(m1Rates[1]) ||
-                   IsBearishEngulfing(m1Rates[2], m1Rates[1]) ||
-                   (m1Rates[1].close < m1Rates[1].open &&
-                    (m1Rates[1].high - MathMax(m1Rates[1].open, m1Rates[1].close)) >
-                    MathAbs(m1Rates[1].close - m1Rates[1].open));
-         if(!pa) return SIGNAL_NONE;
+         if(InpRequirePriceAction)
+         {
+            bool pa = IsBearishPinBar(m1Rates[1]) ||
+                      IsBearishEngulfing(m1Rates[2], m1Rates[1]) ||
+                      (m1Rates[1].close < m1Rates[1].open &&
+                       (m1Rates[1].high - MathMax(m1Rates[1].open, m1Rates[1].close)) >
+                       MathAbs(m1Rates[1].close - m1Rates[1].open));
+            if(!pa) { LogSkip("sell: no price action"); return SIGNAL_NONE; }
+         }
 
          return SIGNAL_SELL;
       }
 
       return SIGNAL_NONE;
+   }
+
+private:
+   void LogSkip(string reason)
+   {
+      if(InpDebugSkipReasons)
+         Print("[SCALPER][SKIP][SIGNAL] ", reason);
    }
 };
 
@@ -1368,6 +1420,12 @@ private:
 
    datetime m_lastBarTime;
 
+   void LogSkip(string reason)
+   {
+      if(InpDebugSkipReasons)
+         Print("[SCALPER][SKIP] ", reason);
+   }
+
    bool IsNewBar()
    {
       datetime barTime = iTime(_Symbol, PERIOD_M1, 0);
@@ -1419,32 +1477,36 @@ public:
       if(!IsNewBar()) return;
 
       // Update indicators
-      if(!m_indicators.Update()) return;
+      if(!m_indicators.Update()) { LogSkip("indicators not ready"); return; }
 
       // Pre-entry filters
-      if(!m_session.IsAllowed()) return;
-      if(!m_spread.IsSpreadOk()) return;
-      if(!m_drawdown.IsAllowed()) return;
-      if(!m_volatility.IsVolatilityOk()) return;
-      if(!m_risk.IsMarginSafe()) return;
+      if(!m_session.IsAllowed())    { LogSkip("session blocked"); return; }
+      if(!m_spread.IsSpreadOk())    { LogSkip("spread fail"); return; }
+      if(!m_drawdown.IsAllowed())   { LogSkip("drawdown lock"); return; }
+      if(!m_volatility.IsVolatilityOk()) { LogSkip("volatility fail"); return; }
+      if(!m_risk.IsMarginSafe())    { LogSkip("margin unsafe"); return; }
 
       // Check position limits
-      if(m_risk.CountPositions() >= m_risk.GetMaxPositions()) return;
+      if(m_risk.CountPositions() >= m_risk.GetMaxPositions())
+      { LogSkip("max positions"); return; }
 
       // Get M5 trend
       ENUM_TREND_DIR trend = m_structure.GetTrend();
-      if(trend == TREND_NONE) return;
+      if(trend == TREND_NONE) { LogSkip("no M5 trend"); return; }
 
       // Get M1 signal
       ENUM_SIGNAL signal = m_signal.GetSignal(trend);
-      if(signal == SIGNAL_NONE) return;
+      if(signal == SIGNAL_NONE) return;  // signal engine logs its own skip reasons
 
       // Cooldown check
-      if(signal == SIGNAL_BUY && m_cooldown.IsBuyCooldown()) return;
-      if(signal == SIGNAL_SELL && m_cooldown.IsSellCooldown()) return;
+      if(signal == SIGNAL_BUY && m_cooldown.IsBuyCooldown())
+      { LogSkip("buy cooldown"); return; }
+      if(signal == SIGNAL_SELL && m_cooldown.IsSellCooldown())
+      { LogSkip("sell cooldown"); return; }
 
       // No duplicate direction
-      if(m_risk.HasDirectionPosition(signal)) return;
+      if(m_risk.HasDirectionPosition(signal))
+      { LogSkip("duplicate direction"); return; }
 
       // Calculate SL/TP
       double entryPrice, sl, tp;
